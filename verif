@@ -1,0 +1,188 @@
+J'ai une baie Netapp dans un datacenter qui heberge ma prod avec des vserver NFS et cifs
+Ces vserver sont replique via Snapmirror sur une autre baie Netapp dans un  autre datacenter
+Je vais arreter la baie de destination qui heberge donc les volume repliques et d' autres vserver de hors-prod
+Comment procederait tu en details, avec les verifs a faire, les actions avant pendant et apres l' intervention
+Il s' aggit de baie AFF400
+Place toi comme un expert Netapp/infra/datacenter pour optimiser au maximum cette operation et assurer le succes de la tache
+Pose moi des questions si tu as besoin de details sur les equipement et l'operation
+
+Voici comment je mènerais l'opération, en partant d'une hypothèse : une paire HA AFF A400 en cluster 2 nœuds switchless, réplication SnapMirror asynchrone (volume ou SVM-DR), arrêt temporaire. Les questions en fin de message peuvent faire évoluer le plan sur certains points.
+
+0. Ce qu'il faut avoir en tête
+SnapMirror async fonctionne en mode « pull » : c'est la destination qui déclenche les transferts. Si elle est éteinte, la prod ne tente rien et ses I/O ne sont pas touchées. Le vrai risque côté prod, c'est l'espace : le snapshot commun SnapMirror reste verrouillé sur la source et garde tous les blocs modifiés pendant toute la durée de l'arrêt.
+Pendant l'arrêt, tu n'as plus de DR. Il faut que ce soit écrit et accepté : risque validé par le métier, gel des changements en prod, sauvegardes locales de la source vérifiées.
+Les trois choses qui peuvent vraiment mal tourner :
+Une relation SnapMirror Synchronous en StrictSync : la prod passe en erreur d'I/O.
+Le chiffrement NVE/NAE avec un gestionnaire de clés externe injoignable au redémarrage : les volumes ne remontent pas.
+La perte du snapshot commun : il faut alors refaire une rebaseline complète.
+1. Préparation (J-15 à J-2)
+Inventaire et dépendances
+
+Côté destination :
+
+cluster show ; cluster ha show ; storage failover show
+version ; system node show -fields uptime,model,serialnumber
+snapmirror show -fields source-path,destination-path,type,policy,policy-type,state,status,schedule,lag-time,healthy,newest-snapshot
+snapmirror list-destinations          # la DR est-elle elle-même source (cascade / fan-out) ?
+vserver show -fields subtype,operational-state   # dp-destination vs SVM hors-prod
+volume flexcache show ; volume flexcache origin show-caches
+storage aggregate object-store show   # FabricPool ? Si oui, où est le bucket ?
+security key-manager keystore show ; security key-manager external show-status
+
+Côté source (prod) :
+
+snapmirror list-destinations -fields policy-type
+
+Les points bloquants à repérer :
+
+Constat	Conséquence	Action
+policy-type = strict-sync-mirror	Les I/O prod échouent dès que la DR tombe	Passer la relation en async ou basculer avant l'arrêt. No-go sinon.
+sync-mirror	Passe en OutOfSync puis se resynchronise toute seule	OK, à surveiller
+SnapMirror active sync (SM-BC) / Mediator	Logique de bascule automatique	Plan spécifique à prévoir
+Cascade (DR → 3e site)	Le 3e site prend du retard aussi	À inclure dans la communication
+FlexCache dont l'origine est sur la DR	Les caches deviennent indisponibles	Identifier les consommateurs
+Gestionnaire de clés externe (KMIP)	Les volumes chiffrés ne montent pas sans lui	Vérifier qu'il est joignable au boot, et pas hébergé dans la baie elle-même
+Onboard Key Manager	Passphrase nécessaire en cas de souci	security key-manager onboard show-backup à mettre au coffre, passphrase vérifiée
+Protéger le snapshot commun côté source
+
+Pour chaque volume source :
+
+volume snapshot autodelete show -vserver <svm_prod> -fields enabled,commitment,trigger
+volume show -vserver <svm_prod> -fields size,used,percent-used,percent-snapshot-space,autosize-mode,max-autosize
+storage aggregate show -fields size,usedsize,percent-used
+commitment destroy est interdit : ce mode peut supprimer les snapshots verrouillés par SnapMirror, ce qui impose une rebaseline. Il faut repasser en try.
+Estime la croissance à prévoir : taux de changement quotidien × durée de l'arrêt (la taille des derniers transferts dans snapmirror show -fields last-transfer-size donne un bon ordre de grandeur). Vérifie que les volumes et aggrégats source peuvent l'absorber, en ajustant l'autosize si besoin.
+Consommateurs des SVM hors-prod
+vserver nfs connected-clients show -vserver <svm_hp>      # ONTAP 9.7+
+vserver cifs session show -vserver <svm_hp>
+vserver cifs session file show -vserver <svm_hp>
+
+Établis la liste de tout ce qui consomme ces SVM : datastores NFS VMware, PV Trident, bases de données (dNFS), partages applicatifs, sauvegardes qui lisent les volumes DR (NDMP, SnapCenter, Veeam…). Chaque propriétaire doit avoir une procédure d'arrêt et de relance. Un client NFS en montage hard qui perd son serveur se retrouve avec des processus bloqués, et il est bien plus propre de l'arrêter avant.
+
+Accès et logistique
+BMC de chaque nœud testé : system service-processor show, puis SSH sur le BMC et system console. Tu en as besoin pour voir le halt et surveiller le boot.
+Compte admin local du cluster et du BMC avec un mot de passe connu. Ne dépends pas de l'AD.
+Câblage étiqueté, PDU identifiées. Sache qui coupe physiquement : toi ou les mains du DC.
+Case proactif chez NetApp (« planned power-down ») avec les numéros de série, et le délai d'intervention pièces vérifié. Un redémarrage à froid après une longue uptime, c'est le moment où les boot media, PSU et DIMM lâchent.
+Communication : équipes hors-prod, exploitation, responsable de la prod (perte du DR), astreinte.
+2. Veille (J-1)
+Health check, aucun défaut toléré avant l'arrêt
+system health status show ; system health alert show
+system chassis fru show ; system node environment sensors show -state !normal
+storage aggregate show -state !online
+storage aggregate show -fields raidstatus        # aucun reconstruct / degraded
+storage disk show -container-type broken
+storage aggregate show-spare-disks
+volume show -state !online
+network port show -link down
+network interface show -is-home false
+event log show -severity <=ERROR -time >1d
+cluster time-service ntp status show
+security certificate show -expiration <30d       # un cert expiré pose problème au redémarrage
+
+Si un composant est en défaut (PSU, disque, batterie NVRAM…), tu le corriges avant, ou tu reportes.
+
+Sauvegarde de la config
+system configuration backup create -node <node1> -backup-type cluster -backup-name pre_arret_YYYYMMDD
+system configuration backup show
+
+Copie-la hors baie avec system configuration backup settings ou par HTTP.
+
+Fais aussi un dump texte en SSH (rows 0) de :
+vserver show, network interface show, network route show, network port show, vserver export-policy rule show, vserver cifs share show, vserver cifs show, vserver services name-service dns show, snapmirror show -instance, snapmirror policy show, job schedule show, license show, cluster peer show -instance, vserver peer show.
+
+Ce dump sert de référence pour le comparatif avant/après.
+
+3. Jour J : avant l'arrêt (T-2h → T0)
+Go/No-Go : health check au vert, accès BMC OK, clients hors-prod prêts, aucun StrictSync, risque DR accepté.
+Monitoring en maintenance : fenêtre de maintenance AIQUM (sinon les alertes de lag fusent côté source aussi), Cloud Insights / Zabbix / Centreon, traps SNMP. Suspends les jobs SnapCenter et de sauvegarde qui touchent la DR.
+AutoSupport pour éviter l'ouverture automatique de cases :
+system node autosupport invoke -node * -type all -message "MAINT=12h arret planifie baie DR"
+Dernier transfert SnapMirror pour réduire le RPO au minimum :
+snapmirror update -destination-path <svm_dr>:<vol>     # ou <svm_dr>: pour du SVM-DR
+snapmirror show -fields state,status,lag-time,healthy  # attendre status = Idle partout
+Quiesce une fois tout à Idle :
+snapmirror quiesce -destination-path *
+snapmirror show -fields state,status     # Quiesced partout
+
+Archive cette sortie (lag, newest-snapshot). Elle te servira de preuve et de point de reprise.
+
+Arrêt des clients hors-prod dans l'ordre prévu (VM, pods, applis), puis vérifie qu'il n'y a plus d'I/O :
+vserver nfs connected-clients show -vserver <svm_hp>
+vserver cifs session show -vserver <svm_hp>
+qos statistics volume performance show -vserver <svm_hp>
+Rien ne doit tourner :
+job show -state running
+volume move show
+storage aggregate relocation show
+cluster image show-update-progress
+4. Arrêt (T0)
+system node halt -node * -skip-lif-migration-before-shutdown true -ignore-quorum-warnings true -inhibit-takeover true
+-inhibit-takeover empêche un nœud de prendre la main sur l'autre pendant l'arrêt.
+Suis l'opération sur les deux consoles BMC et attends le prompt LOADER-A> / LOADER-B> sur les deux nœuds. Le contenu de la NVRAM est alors vidé proprement sur disque.
+Ordre de coupure physique :
+Contrôleurs (PSU du châssis A400).
+Étagères (NS224 ou DS224C).
+Switches cluster, s'il y en a.
+Switches data/mgmt, seulement s'ils sont dédiés à la baie et doivent être coupés.
+5. Pendant l'arrêt
+Côté prod, surveille le remplissage des volumes et aggrégats source (snapshots) et le snapshot commun SnapMirror, qui doit rester présent.
+cluster peer show côté source affichera Unavailable, c'est normal.
+Pas de changement sur les relations SnapMirror côté source.
+6. Remise sous tension
+
+Ordre inverse :
+
+Switches.
+Étagères : attendre qu'elles soient prêtes (LED stables, quelques minutes).
+Contrôleurs.
+
+Suis le boot sur les consoles BMC. Si un nœud s'arrête au LOADER, lance boot_ontap.
+
+Contrôles post-boot
+cluster show                         # healthy / eligible
+storage failover show                # possible = true, pas de "waiting for giveback"
+cluster ha show
+system health status show ; system health alert show
+system chassis fru show
+storage aggregate show ; storage aggregate show -fields raidstatus
+storage disk show -container-type broken
+volume show -state !online           # surtout si chiffrés (NVE/NAE) : clés OK ?
+network port show ; network interface show -is-home false
+network interface revert -vserver * -lif *     # si besoin
+vserver show                         # hors-prod running, dp-destination = stopped (normal)
+vserver cifs show ; vserver cifs check -vserver <svm_hp>
+vserver services name-service dns check -vserver <svm_hp>
+cluster time-service ntp status show ; cluster date show   # important pour Kerberos/CIFS
+event log show -severity <=ERROR -time >2h
+
+Compare avec le dump de la veille (LIF, routes, exports, shares).
+
+Reprise SnapMirror
+cluster peer show ; cluster peer health show       # Available
+vserver peer show
+snapmirror resume -destination-path *
+snapmirror update -destination-path <...>          # rattrapage immédiat
+snapmirror show -fields state,status,lag-time,healthy
+Le rattrapage transporte tout le delta accumulé. Si tu redémarres en heures ouvrées, limite le débit pour ne pas saturer le lien inter-DC (snapmirror modify -throttle <KBps> par relation, ou le throttle global replication.throttle.*), puis enlève la limite ensuite.
+Échelonne les updates plutôt que de tout lancer en même temps.
+Critère de fin : healthy = true partout, lag revenu à la normale, schedules qui repartent tout seuls.
+Si un resync échoue faute de snapshot commun : rebaseline (snapmirror initialize, après nettoyage). D'où l'importance de la vérification de l'autodelete en amont.
+Relance des hors-prod et clôture
+Relance des clients : remount NFS, rescan des datastores ESXi, tridentctl get backend pour Trident, test d'accès aux partages CIFS.
+Monitoring et jobs de sauvegarde réactivés, fenêtre AIQUM fermée.
+AutoSupport de fin de maintenance :
+system node autosupport invoke -node * -type all -message "MAINT=END"
+Fermeture du case NetApp, mini-retour d'expérience : durée réelle, volume de rattrapage, incidents.
+Mes questions, par ordre d'impact sur le plan
+Pourquoi l'arrêt, et pour combien de temps ? Travaux électriques, déménagement (avec changement d'IP ? il faudra alors modifier les adresses du cluster peer et des LIF intercluster), décommissionnement définitif (c'est une autre procédure : break/delete/release des relations) ?
+Composition du cluster de destination : la seule paire A400 en switchless, ou d'autres nœuds et des switches cluster ? Version ONTAP ?
+Type de réplication : SVM-DR ou volume ? Y a-t-il du SnapMirror Synchronous, de l'active sync, une cascade vers un 3e site, du FlexCache, ou des sauvegardes qui lisent la DR ?
+Chiffrement : NVE/NAE/NSE ? Onboard Key Manager ou KMIP externe, et dans ce cas, où est-il hébergé ?
+Étagères : NS224 ou DS224C ? Combien ?
+Consommateurs des SVM hors-prod : VMware en NFS, Kubernetes/Trident, bases de données ? Qui les arrête et qui les relance ?
+Outillage : AIQUM, SnapCenter, outil de sauvegarde, supervision ?
+Sur site : tu es présent physiquement ou ce sont les équipes du DC ? Les accès BMC sont-ils déjà testés ?
+
+
+
