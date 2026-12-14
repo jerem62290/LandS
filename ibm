@@ -1,0 +1,142 @@
+J'ai du san ibm storewize dans un datacenter qui heberge ma prod (disques isci pour aix sur power avec vios)
+Ce stockage est replique via groupe de cohérence  sur une autre baie dans un  autre datacenter
+Je vais arreter la baie de destination qui heberge donc les volume repliques et d' autres vserver de hors-prod
+Comment procederait tu en details, avec les verifs a faire, les actions avant pendant et apres l' intervention
+Il s' aggit de storewize v7200 et v5200
+Place toi comme un expert ibm/infra/datacenter pour optimiser au maximum cette operation et assurer le succes de la tache
+Pose moi des questions si tu as besoin de details sur les equipement et l'operation
+
+Voici comment je mènerais l'opération. Je pars de l'hypothèse la plus courante : un arrêt temporaire de la baie DR, une réplication Metro ou Global Mirror classique en consistency groups (CG), et la prod qui continue de tourner sur la baie source. Mes questions sont à la fin, car certaines réponses peuvent changer le plan.
+
+Deux précisions :
+
+Les noms commerciaux sont FlashSystem 7200 / 5200 (gamme qui a succédé aux Storwize V7000/V5000), sous IBM Storage Virtualize. Le CLI est identique sur les deux baies.
+« vserver » est un terme NetApp. Ici, je comprends des hôtes ou des LPAR hors-prod dont les volumes sont sur la baie DR.
+
+Principe clé : on n'éteint jamais une baie auxiliaire sous une réplication active. On arrête d'abord proprement les CG, puis le partenariat, depuis la prod. Sinon, en Metro Mirror, la prod peut subir un gel ou une hausse de latence des I/O avant que la perte du partenaire soit détectée. Et dans tous les cas, tu prends une rafale d'erreurs.
+
+Préparation (J-7 à J-1)
+
+1. Réplication (à lancer sur les deux baies)
+
+lssystem              # code_level, nom
+lspartnership         # fully_configured, FC ou IP
+lsrcconsistgrp        # state, primary, master/aux, copy_type, cycling_mode
+lsrcrelationship      # repérer les relations hors CG (consistency_group_name vide)
+
+À vérifier :
+
+Tous les CG sont en consistent_synchronized.
+Le primaire est toujours côté prod. Un CG dont le primaire est sur la baie DR veut dire que de la prod tourne là-bas.
+Les relations isolées (hors CG) sont à traiter aussi.
+
+2. Dépendances hôtes : le piège n°1
+
+lshost ; lshostvdiskmap ; lsvdisk    # noter les vdisk_UID
+
+Côté VIOS (oem_setup_env) et sur les LPAR AIX :
+
+lspath ; lsmpio -ar
+lsattr -El hdiskX -a unique_id       # contient l'UID du vdisk
+lsvg -p <vg>
+
+Fais la correspondance UID ↔ hdisk pour t'assurer qu'aucun VIOS ni aucune LPAR de prod n'a de chemin vers la baie DR. Les cas classiques à chercher :
+
+un miroir LVM AIX entre les deux sites (rootvg ou VG applicatif) ;
+du paging sur un disque DR ;
+des LUN hors-prod servies par les VIOS de prod.
+
+3. Santé de la baie DR : rien ne doit être en cours.
+
+lseventlog -fixed no
+lsnodecanister ; lsenclosure ; lsenclosurebattery ; lsenclosurepsu
+lsdrive ; lsarray ; lsarraysyncprogress
+lsvdisksyncprogress ; lsmigrate ; lsfcmap ; lsupdate
+
+Il faut : aucune erreur non résolue, aucun rebuild, migration ou mise à jour en cours, des batteries OK et de la capacité de spare/rebuild disponible.
+
+4. Chiffrement : critique au redémarrage
+
+lsencryption ; lskeyserver
+Clés USB : elles doivent être présentes sur site au redémarrage.
+Key server : il doit être joignable depuis le DR au redémarrage.
+
+Sinon, les arrays restent offline au boot.
+
+5. Sauvegardes
+
+Lance svcconfig backup, puis récupère hors de la baie les fichiers /dumps/svc.config.backup.* (scp).
+Fais un support package (snap).
+Exporte l'état en CSV (lsvdisk -delim ,, lshostvdiskmap -delim ,, etc.) pour pouvoir comparer après.
+Teste avant le jour J les accès superuser et service assistant, ainsi que les IP de management et de service.
+
+6. Organisation
+
+Faire valider par écrit la fenêtre sans DR (RPO dégradé) et éviter les périodes critiques côté métier.
+Planifier l'arrêt des applis et LPAR hors-prod avec leurs propriétaires.
+Ouvrir un ticket proactif chez IBM et vérifier que le contrat est actif.
+Prévenir Call Home et Storage Insights, et passer le monitoring en maintenance.
+Prévoir l'accès physique sur site.
+Estimer le volume à resynchroniser au retour (taux d'écriture en prod × durée de l'arrêt) par rapport à la bande passante inter-sites.
+Jour J : l'arrêt
+Photo de l'état initial : sauvegarde les sorties de lsrcconsistgrp, lspartnership, lshost et lsvdisk sur les deux baies.
+Hors-prod : arrêt des applis, puis umount et varyoffvg, puis shutdown des LPAR. Si un VIOS partagé avec la prod voit des disques DR, passe ces hdisks en Defined avec rmdev -l (sans -d) pour éviter des chemins en erreur.
+Vérifier qu'il n'y a plus d'I/O hôte sur la baie DR (onglet performance de la GUI, ou lssystemstats).
+Depuis la baie prod, arrête les CG :
+stoprcconsistgrp <CG>      # surtout SANS -access
+stoprcrelationship <rel>   # pour les relations hors CG
+lsrcconsistgrp             # attendu : consistent_stopped
+
+Avec -access, l'auxiliaire deviendrait accessible en écriture : le CG passerait en idling et la reprise serait bien plus lourde. Sans -access, l'auxiliaire garde une image cohérente figée au moment du stop.
+
+Arrête le partenariat, d'abord côté prod, puis côté DR :
+chpartnership -stop <systeme_distant>
+lspartnership              # état *_stopped
+Contrôle de la prod : hôtes online, latence normale, aucune nouvelle alerte.
+Arrête la baie DR avec stopsystem (ou depuis la GUI). Attends que tous les canisters soient réellement arrêtés : LEDs, plus de ping, destage du cache terminé. Coupe ensuite les alimentations, d'abord l'enclosure de contrôle, puis les expansions. Ne jamais couper une alimentation avant la fin du stopsystem.
+Pendant l'arrêt
+Surveille la prod (performances, event log) et note l'heure exacte de l'arrêt.
+Gèle la configuration : ne redimensionne et ne supprime aucun volume répliqué tant que le DR est arrêté.
+Redémarrage
+Si tout le site DR a été coupé : réseau et SAN, puis NTP, DNS et key server d'abord.
+Allume d'abord les expansions, attends qu'elles soient prêtes, puis l'enclosure de contrôle. Prévois du temps pour la recharge des batteries : les canisters attendent une charge suffisante avant d'activer le cache.
+Contrôles :
+lsnodecanister ; lsenclosure ; lsdrive ; lsarray ; lsmdisk
+lsvdisk -filtervalue status=offline
+lsencryption ; lseventlog -fixed no
+
+Si tu as des disques HDD NL-SAS dans les expansions, regarde de près ceux qui ne sont pas revenus. Un disque qui ne redémarre pas après une coupure, c'est classique.
+
+Relance le partenariat des deux côtés avec chpartnership -start, puis vérifie que lspartnership repasse en fully_configured. Si le partenariat est en IP, contrôle aussi lsportip et les portsets.
+Protège l'image DR avant la resynchro (recommandé). Pendant la resynchro, l'auxiliaire est incohérent : si la prod tombe à ce moment-là, ton DR est inutilisable. Fais donc une FlashCopy des volumes auxiliaires dans un groupe FC, sans copie de fond :
+mkfcconsistgrp -name <fccg>
+mkfcmap -source <aux_vol> -target <snap_vol> -consistgrp <fccg> -copyrate 0
+startfcconsistgrp -prep <fccg>
+
+En GMCV, c'est inutile : les change volumes jouent déjà ce rôle.
+
+Depuis la baie prod, relance les CG :
+startrcconsistgrp <CG>
+lsrcconsistgrp                 # inconsistent_copying → consistent_synchronized
+lsrcrelationshipprogress <rel>
+
+Le système peut demander -force si l'état est consistent_stopped avec sync=out_of_sync. C'est attendu : cela signifie que tu acceptes la perte temporaire de cohérence pendant la resynchro, qui est justement couverte par la FlashCopy de l'étape 5. Surveille la saturation du lien et ajuste au besoin chpartnership -backgroundcopyrate / -linkbandwidthmbits.
+
+Une fois les CG en consistent_synchronized :
+supprime la FlashCopy de protection ;
+redémarre le hors-prod : VIOS, cfgmgr, varyonvg, et vérifie que tous les chemins sont Enabled avec lspath ;
+acquitte les événements et retire la maintenance du monitoring et du Call Home ;
+refais un svcconfig backup final et compare avec la photo de l'état initial.
+Mes questions
+Est-ce un arrêt temporaire (combien de temps ?) ou un décommissionnement ? Est-ce la même intervention que l'arrêt de la NetApp DR, c'est-à-dire tout le site DR ?
+Quel type de réplication : Metro Mirror, Global Mirror, GMCV, ou réplication par politiques (volume groups, code 8.5 ou plus) ? Partenariat en FC ou en IP ? Quel code level sur chaque baie ?
+Laquelle est en prod : la 7200, avec la 5200 en DR ?
+Le chiffrement est-il activé ? Si oui, avec des clés USB ou un key server ?
+Les VIOS sont-ils dédiés à chaque site, ou des VIOS/LPAR de prod voient-ils des LUN de la baie DR (miroir LVM, hors-prod servi par les VIOS de prod) ?
+Y a-t-il des expansions avec des disques HDD ?
+
+Avec tes réponses, j'ajuste le plan et je t'en fais un runbook prêt à dérouler.
+
+Tu veux que je mette ça sur un Whiteboard ?
+
+
